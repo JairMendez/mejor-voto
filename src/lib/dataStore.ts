@@ -1,4 +1,5 @@
-// Local storage data management for the electoral platform
+// src/lib/dataStore.ts - REEMPLAZAR COMPLETO
+import { debounce } from 'lodash';
 
 export interface Candidate {
   id: string;
@@ -28,9 +29,87 @@ const STORAGE_KEYS = {
   CANDIDATES: 'electoral_candidates',
   VOTES: 'electoral_votes',
   STATUS: 'electoral_status',
+  VOTED_DNIS: 'electoral_voted_dnis',
 };
 
-// Initialize default candidates
+// Cache en memoria para evitar parseos constantes
+let candidatesCache: Candidate[] | null = null;
+let votesCache: Vote[] | null = null;
+let statusCache: VotingStatus | null = null;
+
+// Función auxiliar para comprimir imágenes base64
+export const compressImage = async (base64: string, maxWidth = 400, quality = 0.7): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      let width = img.width;
+      let height = img.height;
+
+      if (width > maxWidth) {
+        height = (height * maxWidth) / width;
+        width = maxWidth;
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('No se pudo obtener el contexto del canvas'));
+        return;
+      }
+
+      ctx.drawImage(img, 0, 0, width, height);
+      const compressed = canvas.toDataURL('image/jpeg', quality);
+      resolve(compressed);
+    };
+    img.onerror = reject;
+    img.src = base64;
+  });
+};
+
+export const convertImageToBase64 = (file: File): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    if (file.size > 5 * 1024 * 1024) {
+      reject(new Error('El archivo es demasiado grande (máximo 5MB)'));
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = async () => {
+      try {
+        const base64 = reader.result as string;
+        // Comprimir automáticamente si es mayor a 500KB
+        if (file.size > 500 * 1024) {
+          const compressed = await compressImage(base64, 400, 0.8);
+          resolve(compressed);
+        } else {
+          resolve(base64);
+        }
+      } catch (error) {
+        reject(error);
+      }
+    };
+    reader.onerror = (error) => reject(error);
+  });
+};
+
+// Guardado optimizado con debounce
+const debouncedSave = debounce((key: string, data: string) => {
+  try {
+    localStorage.setItem(key, data);
+  } catch (e) {
+    console.error('Error al guardar en localStorage:', e);
+    // Si se excede el límite, limpiar caché antiguo
+    if (e instanceof DOMException && e.name === 'QuotaExceededError') {
+      console.warn('Límite de almacenamiento excedido. Limpiando caché...');
+      // Aquí podrías implementar lógica para limpiar datos antiguos
+    }
+  }
+}, 300);
+
 const defaultCandidates: Candidate[] = [
   {
     id: "p1",
@@ -82,28 +161,27 @@ const defaultCandidates: Candidate[] = [
   },
 ];
 
-export const convertImageToBase64 = (file: File): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = (error) => reject(error);
-  });
-};
-
 export const dataStore = {
   // Candidates
   getCandidates(): Candidate[] {
+    if (candidatesCache) return candidatesCache;
+    
     const stored = localStorage.getItem(STORAGE_KEYS.CANDIDATES);
     if (!stored) {
       this.setCandidates(defaultCandidates);
+      candidatesCache = defaultCandidates;
       return defaultCandidates;
     }
-    return JSON.parse(stored);
+    
+    candidatesCache = JSON.parse(stored);
+    return candidatesCache!;
   },
 
   setCandidates(candidates: Candidate[]) {
-    localStorage.setItem(STORAGE_KEYS.CANDIDATES, JSON.stringify(candidates));
+    candidatesCache = candidates;
+    const data = JSON.stringify(candidates);
+    debouncedSave(STORAGE_KEYS.CANDIDATES, data);
+    localStorage.setItem(STORAGE_KEYS.CANDIDATES, data);
   },
 
   addCandidate(candidate: Omit<Candidate, 'id'>) {
@@ -136,16 +214,26 @@ export const dataStore = {
 
   // Votes
   getVotes(): Vote[] {
+    if (votesCache) return votesCache;
+    
     const stored = localStorage.getItem(STORAGE_KEYS.VOTES);
-    if (!stored) return [];
-    return JSON.parse(stored).map((v: any) => ({
+    if (!stored) {
+      votesCache = [];
+      return [];
+    }
+    
+    votesCache = JSON.parse(stored).map((v: any) => ({
       ...v,
       timestamp: new Date(v.timestamp),
     }));
+    return votesCache!;
   },
 
   setVotes(votes: Vote[]) {
-    localStorage.setItem(STORAGE_KEYS.VOTES, JSON.stringify(votes));
+    votesCache = votes;
+    const data = JSON.stringify(votes);
+    debouncedSave(STORAGE_KEYS.VOTES, data);
+    localStorage.setItem(STORAGE_KEYS.VOTES, data);
   },
 
   addVote(vote: Omit<Vote, 'id' | 'timestamp'>) {
@@ -160,6 +248,33 @@ export const dataStore = {
     return newVote;
   },
 
+  // Verificar si un DNI ya votó
+  hasVoted(dni: string): boolean {
+    const votedDNIs = JSON.parse(
+      localStorage.getItem(STORAGE_KEYS.VOTED_DNIS) || '[]'
+    );
+    return votedDNIs.includes(dni);
+  },
+
+  // Registrar voto con verificación de DNI
+  registerVote(dni: string, vote: Omit<Vote, 'id' | 'timestamp'>) {
+    if (this.hasVoted(dni)) {
+      throw new Error('Este DNI ya ha votado');
+    }
+    
+    // Guardar voto
+    const newVote = this.addVote(vote);
+    
+    // Marcar DNI como votado
+    const votedDNIs = JSON.parse(
+      localStorage.getItem(STORAGE_KEYS.VOTED_DNIS) || '[]'
+    );
+    votedDNIs.push(dni);
+    localStorage.setItem(STORAGE_KEYS.VOTED_DNIS, JSON.stringify(votedDNIs));
+    
+    return newVote;
+  },
+
   getVoteStats() {
     const votes = this.getVotes();
     const candidates = this.getCandidates();
@@ -170,33 +285,27 @@ export const dataStore = {
       deputy: {} as Record<string, number>,
     };
 
-    // Initialize counts including null votes
     candidates.forEach(c => {
       stats[c.category][c.id] = 0;
     });
     
-    // Add null vote categories
     stats.president['null'] = 0;
     stats.mayor['null'] = 0;
     stats.deputy['null'] = 0;
 
-    // Count votes
     votes.forEach(vote => {
-      // President votes
       if (vote.president === 'null' || !vote.president) {
         stats.president['null']++;
       } else if (stats.president[vote.president] !== undefined) {
         stats.president[vote.president]++;
       }
       
-      // Mayor votes
       if (vote.mayor === 'null' || !vote.mayor) {
         stats.mayor['null']++;
       } else if (stats.mayor[vote.mayor] !== undefined) {
         stats.mayor[vote.mayor]++;
       }
       
-      // Deputy votes
       if (vote.deputy === 'null' || !vote.deputy) {
         stats.deputy['null']++;
       } else if (stats.deputy[vote.deputy] !== undefined) {
@@ -208,21 +317,25 @@ export const dataStore = {
   },
 
   getVotingStatus(): VotingStatus {
+    if (statusCache) return statusCache;
+    
     const stored = localStorage.getItem(STORAGE_KEYS.STATUS);
     if (!stored) {
-      return {
+      statusCache = {
         isActive: false,
         isFinished: false,
         startTime: null,
         endTime: null
       };
+      return statusCache;
     }
-    return JSON.parse(stored);
+    statusCache = JSON.parse(stored);
+    return statusCache;
   },
 
   startVoting() {
     const now = new Date();
-    const endTime = new Date(now.getTime() + 24 * 60 * 60 * 1000); // +24 horas
+    const endTime = new Date(now.getTime() + 24 * 60 * 60 * 1000);
     
     const status: VotingStatus = {
       isActive: true,
@@ -230,6 +343,7 @@ export const dataStore = {
       startTime: now.toISOString(),
       endTime: endTime.toISOString()
     };
+    statusCache = status;
     localStorage.setItem(STORAGE_KEYS.STATUS, JSON.stringify(status));
     return status;
   },
@@ -240,15 +354,19 @@ export const dataStore = {
       ...currentStatus,
       isActive: false,
       isFinished: true,
-      endTime: new Date().toISOString() // Marca el fin real ahora mismo
+      endTime: new Date().toISOString()
     };
+    statusCache = status;
     localStorage.setItem(STORAGE_KEYS.STATUS, JSON.stringify(status));
     return status;
   },
 
   resetVoting() {
+    statusCache = null;
+    votesCache = null;
     localStorage.removeItem(STORAGE_KEYS.STATUS);
-    localStorage.removeItem(STORAGE_KEYS.VOTES); // Opcional: limpiar votos al reiniciar
+    localStorage.removeItem(STORAGE_KEYS.VOTES);
+    localStorage.removeItem(STORAGE_KEYS.VOTED_DNIS);
   },
 
   importVotesFromCSV(csvData: string) {
@@ -263,7 +381,7 @@ export const dataStore = {
     const validIds = new Set(candidates.map(c => c.id));
     
     lines.forEach((line, index) => {
-      if (index === 0) return; // Skip header
+      if (index === 0) return;
       
       const [president, mayor, deputy] = line.split(',').map(s => s.trim());
       
@@ -290,7 +408,7 @@ export const dataStore = {
       imported++;
     });
 
-    localStorage.setItem(STORAGE_KEYS.VOTES, JSON.stringify(votes));
+    this.setVotes(votes);
     return { imported, nullVotes, invalidRows };
   },
 
@@ -324,7 +442,6 @@ export const dataStore = {
 
     this.setVotes(updatedVotes);
     return cleanedCount;
-
   },
 
   getWinners() {
@@ -353,7 +470,12 @@ export const dataStore = {
       mayor: getCategoryWinner('mayor'),
       deputy: getCategoryWinner('deputy'),
     };
-  }
+  },
 
-  
+  // Limpiar caché (útil para testing)
+  clearCache() {
+    candidatesCache = null;
+    votesCache = null;
+    statusCache = null;
+  }
 };
